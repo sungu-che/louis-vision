@@ -621,6 +621,7 @@ pub fn evaluate_haring_quat_pose_22(
         local_quats: q,
         squash_y,
         aerial_y_m,
+        preserve_world_y: false,
     }
 }
 

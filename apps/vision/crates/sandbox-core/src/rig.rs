@@ -22,6 +22,7 @@ pub mod edit;
 pub mod haring_dancer;
 pub mod haring_dancer_sc;
 pub mod haring_mesh;
+pub mod haring_silhouette;
 pub mod stage_cad;
 pub mod urdf;
 pub mod venue_cad;

@@ -10025,6 +10025,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "candle-core",
+ "flate2",
  "image",
  "lv-avatar",
  "lv-core",

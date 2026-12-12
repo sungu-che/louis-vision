@@ -26,6 +26,23 @@ pub struct HaringParametricSpec {
     pub outline_margin_m: f32,
     pub air_gap_m: f32,
     pub tick_radius_m: f32,
+    // ── JS `HARING_CHARACTER_SPECS` 1:1 dimensions (used by `build_haring_js_tubular_mesh`) ──
+    /// Hip height as a ratio of `stature_m` (JS `hipHeightRatio`).
+    pub hip_height_ratio: f32,
+    /// Half distance between shoulder joints (JS `shoulderHalfW`).
+    pub shoulder_half_w_m: f32,
+    pub chest_rx_m: f32,
+    pub chest_rz_m: f32,
+    pub waist_rx_m: f32,
+    pub waist_rz_m: f32,
+    pub pelvis_rx_m: f32,
+    pub pelvis_rz_m: f32,
+    /// Arm segment length multiplier on `stature/1.25` (JS `armLenScale`).
+    pub arm_len_scale: f32,
+    /// Half pelvic width (JS `hipHalfW`).
+    pub hip_half_w_m: f32,
+    /// Calf tube radius (JS `calfR`).
+    pub calf_r_m: f32,
 }
 
 impl Default for HaringParametricSpec {
@@ -46,6 +63,17 @@ impl Default for HaringParametricSpec {
             outline_margin_m: 0.0165,
             air_gap_m: 0.058,
             tick_radius_m: 0.012,
+            hip_height_ratio: 0.4394,
+            shoulder_half_w_m: 0.125,
+            chest_rx_m: 0.140,
+            chest_rz_m: 0.100,
+            waist_rx_m: 0.130,
+            waist_rz_m: 0.095,
+            pelvis_rx_m: 0.146,
+            pelvis_rz_m: 0.122,
+            arm_len_scale: 1.0,
+            hip_half_w_m: 0.112,
+            calf_r_m: 0.060,
         }
     }
 }
@@ -66,6 +94,53 @@ pub const HARING_CALIBRATED_OUTLINE_5_M: [f32; 5] = [0.0190, 0.0218, 0.0216, 0.0
 pub const HARING_CALIBRATED_JFA_BIAS_5_PX: [f32; 5] = [1.30, 1.65, 1.58, 1.62, 1.15];
 /// Per-dancer calibrated interior crease ink thresholds (`0..=1`).
 pub const HARING_CALIBRATED_INK_THRESH_5: [f32; 5] = [0.52, 0.52, 0.48, 0.48, 0.48];
+
+/// Full 21-dim body specs mirrored 1:1 from `HARING_CHARACTER_SPECS` in
+/// `apps/vision/ui/js/haring-choreo-tracks.js` (slot order red, pink, mint, blue, orange).
+/// Layout: `[stature, hipHeightRatio, headRx, headRy, headRz, neckR, shoulderHalfW,
+/// chestRx, chestRz, waistRx, waistRz, pelvisRx, pelvisRz, armLenScale, armR, handR,
+/// hipHalfW, thighR, calfR, ankleR, footLen, footW, footH, outlineWorldM]`.
+pub const HARING_JS_BODY_SPECS_5: [[f32; 24]; 5] = [
+    [1.19627, 0.48284, 0.11600, 0.10284, 0.09422, 0.03743, 0.13571, 0.12525, 0.07001, 0.13095, 0.06301, 0.09377, 0.06861, 0.86420, 0.04722, 0.04870, 0.07182, 0.05739, 0.05893, 0.04597, 0.20805, 0.06822, 0.09625, 0.01940],
+    [1.13646, 0.42727, 0.13743, 0.12987, 0.12769, 0.05749, 0.09479, 0.12972, 0.08821, 0.13323, 0.07939, 0.12030, 0.08645, 1.03247, 0.04091, 0.04692, 0.07998, 0.05254, 0.05649, 0.04406, 0.19108, 0.06603, 0.09315, 0.01910],
+    [1.31655, 0.41766, 0.11066, 0.09031, 0.11194, 0.03591, 0.09138, 0.13681, 0.08717, 0.12880, 0.07845, 0.12417, 0.08543, 1.03156, 0.03677, 0.04399, 0.06225, 0.05969, 0.05968, 0.04655, 0.19975, 0.05555, 0.07093, 0.01780],
+    [1.24830, 0.46863, 0.12390, 0.09004, 0.09007, 0.03853, 0.08794, 0.12918, 0.08404, 0.13155, 0.07564, 0.12558, 0.08236, 0.97794, 0.04041, 0.05238, 0.07163, 0.05510, 0.05035, 0.03927, 0.16314, 0.06986, 0.09936, 0.01980],
+    [1.22335, 0.53598, 0.09274, 0.11611, 0.09390, 0.03590, 0.07860, 0.15391, 0.06589, 0.09267, 0.05930, 0.14435, 0.06457, 1.09918, 0.04199, 0.05712, 0.04153, 0.08255, 0.06125, 0.04777, 0.16611, 0.06581, 0.09315, 0.02120],
+];
+
+/// Calibrated JS-1:1 body spec for dancer `slot_index % 5` (all 26 fields, including
+/// the `HARING_CHARACTER_SPECS` proportions consumed by `build_haring_js_tubular_mesh`).
+pub fn calibrated_slot_js_spec(slot_index: usize) -> HaringParametricSpec {
+    let b = HARING_JS_BODY_SPECS_5[slot_index % 5];
+    HaringParametricSpec {
+        stature_m: b[0],
+        head_rx_m: b[2],
+        head_ry_m: b[3],
+        head_rz_m: b[4],
+        neck_r_m: b[5],
+        arm_radius_m: b[14],
+        hand_radius_m: b[15],
+        thigh_radius_m: b[17],
+        ankle_radius_m: b[19],
+        foot_len_m: b[20],
+        foot_width_m: b[21],
+        foot_height_m: b[22],
+        outline_margin_m: HARING_CALIBRATED_OUTLINE_5_M[slot_index % 5],
+        air_gap_m: HaringParametricSpec::default().air_gap_m,
+        tick_radius_m: HaringParametricSpec::default().tick_radius_m,
+        hip_height_ratio: b[1],
+        shoulder_half_w_m: b[6],
+        chest_rx_m: b[7],
+        chest_rz_m: b[8],
+        waist_rx_m: b[9],
+        waist_rz_m: b[10],
+        pelvis_rx_m: b[11],
+        pelvis_rz_m: b[12],
+        arm_len_scale: b[13],
+        hip_half_w_m: b[16],
+        calf_r_m: b[18],
+    }
+}
 
 /// Returns the calibrated per-slot parametric specification for dancer `slot_index % 5`
 /// while preserving `HaringParametricSpec::default()` for shared cage/audit baselines.

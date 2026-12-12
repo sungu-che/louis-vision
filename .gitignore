@@ -1,4 +1,5 @@
 /target/
+/target-*/
 **/target/
 **/*.rs.bk
 *.pdb
@@ -16,4 +17,5 @@ SyntheticData/relational/__pycache__/
 apps/vision/ui/assets/haring_360_sculpt_*.bin.gz
 apps/vision/ui/assets/haring_360_sculpt_meta.json
 artifacts/v21_verify_capture/
+artifacts/haring_fit/
 scripts/__pycache__/

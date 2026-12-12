@@ -105,6 +105,7 @@ sandbox-world = { path = "crates/sandbox-world" }
 # Local runtime, lossless image decode, and loopback/LAN transport (0 WAN HTTP crates)
 anyhow      = { workspace = true }
 thiserror   = { workspace = true }
+flate2      = "1"
 candle-core = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
@@ -131,6 +132,9 @@ opt-level = 1
 opt-level = 0
 [profile.dev.package.sandbox-world]
 opt-level = 2
+[profile.dev.package.vision-sandbox]
+opt-level = 2
+
 [profile.dev.package.sandbox-core]
 opt-level = 2
 [profile.dev.package.premium-discount-cpu-kernels]

@@ -559,7 +559,9 @@ fn dist_sq_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
     dx * dx + dy * dy
 }
 
-fn rasterize_mesh_mask(
+/// Z-buffer full-triangle mask rasterizer (no backface cull, `|area| < 1e-4` degenerate skip,
+/// pixel-center `+0.5` sampling). Shared by `render_haring_3d_view_rgb` and silhouette audits.
+pub fn rasterize_mesh_mask(
     verts: &[[f32; 3]],
     tris: &[[u32; 3]],
     project: impl Fn([f32; 3]) -> [f32; 3],
