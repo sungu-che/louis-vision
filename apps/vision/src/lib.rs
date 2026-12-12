@@ -3,6 +3,7 @@
 
 pub mod calibration;
 pub mod dmx_engine;
+pub mod haring_fit;
 pub mod interlock;
 pub mod jelly_stage;
 pub mod live_loop;

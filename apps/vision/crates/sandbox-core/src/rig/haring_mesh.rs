@@ -101,6 +101,9 @@ pub struct HaringQuatPose22 {
     pub local_quats: [[f32; 4]; HARING_BONE_COUNT],
     pub squash_y: f32,
     pub aerial_y_m: f32,
+    /// Mirrors JS `pose.preserveWorldY`: only lift the body when it sinks below the
+    /// floor (`min_y < -0.005`), never press airborne frames down to `y = 0`.
+    pub preserve_world_y: bool,
 }
 
 impl Default for HaringQuatPose22 {
@@ -110,6 +113,7 @@ impl Default for HaringQuatPose22 {
             local_quats: [[0.0, 0.0, 0.0, 1.0]; HARING_BONE_COUNT],
             squash_y: 1.0,
             aerial_y_m: 0.0,
+            preserve_world_y: false,
         }
     }
 }
@@ -253,6 +257,11 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
+/// Public wrapper used by harness-side skin binding.
+pub fn dist_sq_segment_public(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
+    dist_sq_seg3(p, a, b)
+}
+
 fn dist_sq_seg3(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
     let ab = sub3(b, a);
     let len2 = dot3(ab, ab);
@@ -599,6 +608,433 @@ pub fn default_rest_bone_origins(stature_m: f32) -> [[f32; 3]; HARING_BONE_COUNT
         m([-0.114, 0.076, -0.004]),// 20 RightFoot
         m([-0.114, 0.046, 0.088]),// 21 RightToes
     ]
+}
+
+/// Rest skeleton positions mirrored 1:1 from `computeRestBones` in
+/// `apps/vision/ui/js/haring-stage-3d.js:93` (drives `build_haring_js_tubular_mesh`).
+pub fn compute_rest_bones_js(spec: &HaringParametricSpec) -> [[f32; 3]; HARING_BONE_COUNT] {
+    let h = spec.stature_m;
+    let hip_y = h * spec.hip_height_ratio;
+    let head_h = spec.head_ry_m * 2.0;
+    let neck_y = h - head_h - 0.055 * (h / 1.25);
+    let head_y = h - head_h * 0.72;
+    let sh_base_y = neck_y - 0.055 * (h / 1.25);
+    let arm_y = sh_base_y + 0.008;
+    let sh_out = spec.shoulder_half_w_m;
+    let arm_s = spec.arm_len_scale * (h / 1.25);
+    let up_arm_x = sh_out + 0.055 * arm_s;
+    let elbow_x = up_arm_x + 0.195 * arm_s;
+    let wrist_x = elbow_x + 0.190 * arm_s;
+    let hip_x = spec.hip_half_w_m;
+    let ankle_y = spec.foot_height_m;
+    let knee_y = ankle_y + (hip_y - ankle_y) * 0.50;
+    let toe_z = spec.foot_len_m * 0.68;
+    [
+        [0.0, hip_y, 0.0],                                    // 0 Hips
+        [0.0, hip_y + (sh_base_y - hip_y) * 0.28, 0.003],     // 1 Spine
+        [0.0, hip_y + (sh_base_y - hip_y) * 0.58, 0.005],     // 2 Chest
+        [0.0, sh_base_y, 0.003],                              // 3 UpperChest
+        [0.0, neck_y, 0.002],                                 // 4 Neck
+        [0.0, head_y, 0.004],                                 // 5 Head
+        [sh_out * 0.62, arm_y - 0.01, 0.0],                   // 6 LeftShoulder
+        [up_arm_x, arm_y, 0.0],                               // 7 LeftUpperArm
+        [elbow_x, arm_y, 0.0],                                // 8 LeftLowerArm
+        [wrist_x, arm_y, 0.0],                                // 9 LeftHand
+        [-sh_out * 0.62, arm_y - 0.01, 0.0],                  // 10 RightShoulder
+        [-up_arm_x, arm_y, 0.0],                              // 11 RightUpperArm
+        [-elbow_x, arm_y, 0.0],                               // 12 RightLowerArm
+        [-wrist_x, arm_y, 0.0],                               // 13 RightHand
+        [hip_x, hip_y - 0.012, 0.0],                          // 14 LeftUpperLeg
+        [hip_x * 1.02, knee_y, 0.006],                        // 15 LeftLowerLeg
+        [hip_x * 1.02, ankle_y, -0.004],                      // 16 LeftFoot
+        [hip_x * 1.02, ankle_y * 0.52, toe_z],                // 17 LeftToes
+        [-hip_x, hip_y - 0.012, 0.0],                         // 18 RightUpperLeg
+        [-hip_x * 1.02, knee_y, 0.006],                       // 19 RightLowerLeg
+        [-hip_x * 1.02, ankle_y, -0.004],                     // 20 RightFoot
+        [-hip_x * 1.02, ankle_y * 0.52, toe_z],               // 21 RightToes
+    ]
+}
+
+/// Tube append with JS `groundSoleY` flat-sole clamp and `+0.0018` skin epsilon
+/// (`appendClosedTube` in `haring-stage-3d.js:235`).
+fn append_closed_tube_js(
+    stations: &[RingStation],
+    radial_segs: usize,
+    chain_bones: &[(usize, [f32; 3], [f32; 3])],
+    ground_sole_y: f32,
+    out_pos: &mut Vec<[f32; 3]>,
+    out_tris: &mut Vec<[u32; 3]>,
+    out_joints: &mut Vec<[u8; 4]>,
+    out_weights: &mut Vec<[f32; 4]>,
+) {
+    debug_assert!(stations.len() >= 3 && radial_segs >= 4);
+    let s = radial_segs;
+    let ring_count = stations.len();
+
+    let assign_skin = |p: [f32; 3]| -> ([u8; 4], [f32; 4]) {
+        let mut pairs: Vec<(u8, f32)> = chain_bones
+            .iter()
+            .map(|&(bone_idx, ba, bb)| {
+                let d2 = dist_sq_seg3(p, ba, bb);
+                let w = 1.0 / (d2 + 0.0018);
+                (bone_idx as u8, w)
+            })
+            .collect();
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut js = [0u8; 4];
+        let mut ws = [0.0f32; 4];
+        let mut sum = 0.0f32;
+        for (i, (bi, w)) in pairs.into_iter().take(4).enumerate() {
+            js[i] = bi;
+            ws[i] = w;
+            sum += w;
+        }
+        if sum > 1e-8 {
+            for w in &mut ws {
+                *w /= sum;
+            }
+        } else {
+            ws[0] = 1.0;
+        }
+        (js, ws)
+    };
+
+    let t0 = norm3(sub3(stations[1].center, stations[0].center));
+    let t_last = norm3(sub3(
+        stations[ring_count - 1].center,
+        stations[ring_count - 2].center,
+    ));
+    let cap0 = (stations[0].ru.min(stations[0].rv) * 0.25).clamp(0.004, f32::MAX);
+    let cap1 = (stations[ring_count - 1].ru.min(stations[ring_count - 1].rv) * 0.25)
+        .clamp(0.004, f32::MAX);
+
+    let tri0 = out_tris.len();
+    let mut pole0 = sub3(stations[0].center, scale3(t0, cap0));
+    if ground_sole_y > 0.0 && pole0[1] < 0.001 && stations[0].center[1] < ground_sole_y {
+        pole0[1] = 0.0;
+    }
+    let pole0_idx = out_pos.len() as u32;
+    {
+        let (jb, wb) = assign_skin(pole0);
+        out_pos.push(pole0);
+        out_joints.push(jb);
+        out_weights.push(wb);
+    }
+    let ring_base = out_pos.len() as u32;
+    for st in stations {
+        for k in 0..s {
+            let phi = std::f32::consts::TAU * k as f32 / s as f32;
+            let (cp, sp) = phi.sin_cos();
+            let mut p = add3(
+                st.center,
+                add3(scale3(st.u_axis, st.ru * cp), scale3(st.v_axis, st.rv * sp)),
+            );
+            if ground_sole_y > 0.0 && st.center[1] < ground_sole_y && p[1] < 0.014 {
+                p[1] = 0.0;
+            }
+            let (jb, wb) = assign_skin(p);
+            out_pos.push(p);
+            out_joints.push(jb);
+            out_weights.push(wb);
+        }
+    }
+    let ring_end = out_pos.len() as u32;
+    let pole1 = add3(stations[ring_count - 1].center, scale3(t_last, cap1));
+    let pole1_idx = out_pos.len() as u32;
+    {
+        let (jb, wb) = assign_skin(pole1);
+        out_pos.push(pole1);
+        out_joints.push(jb);
+        out_weights.push(wb);
+    }
+    for r in 0..ring_count - 1 {
+        let a0 = ring_base + (r * s) as u32;
+        let a1 = a0 + s as u32;
+        for k in 0..s as u32 {
+            let (b0, b1) = ((k + 1) % s as u32, k);
+            out_tris.push([a0 + b0, a0 + b1, a1 + b0]);
+            out_tris.push([a1 + b0, a0 + b1, a1 + b1]);
+        }
+    }
+    let last_ring = ring_end - s as u32;
+    for k in 0..s as u32 {
+        let (b0, b1) = (k, (k + 1) % s as u32);
+        out_tris.push([pole1_idx, last_ring + b0, last_ring + b1]);
+    }
+    for k in 0..s as u32 {
+        let (b0, b1) = ((k + 1) % s as u32, k);
+        out_tris.push([pole0_idx, ring_base + b0, ring_base + b1]);
+    }
+    ensure_outward_component_winding(out_pos, out_tris, tri0);
+}
+
+/// Full procedural character mirrored 1:1 from `haring-stage-3d.js:359-545`
+/// (`computeRestBones` + 5 spec-driven tube parts with JS station/radius control
+/// tables). Used by the silhouette-IoU harness for JS↔Rust geometry fidelity.
+pub fn build_haring_js_tubular_mesh(spec: &HaringParametricSpec) -> HaringMeshAsset {
+    let bones = compute_rest_bones_js(spec);
+    let h = spec.stature_m;
+    let hip_y = bones[0][1];
+    let spine_y = bones[1][1];
+    let chest_y = bones[2][1];
+    let up_chest_y = bones[3][1];
+    let neck_y = bones[4][1];
+    let head_y = bones[5][1];
+    let nck_r = spec.neck_r_m;
+    let (hrx, hry, hrz) = (spec.head_rx_m, spec.head_ry_m, spec.head_rz_m);
+    let crown_cap = h - hrx * 0.12;
+
+    let mut positions = Vec::new();
+    let mut body_indices = Vec::new();
+    let mut joints = Vec::new();
+    let mut weights = Vec::new();
+
+    // 1. Head + neck (20 radial, 17 rings)
+    let head_pts = catmull_rom_sample(
+        &[
+            [0.0, up_chest_y - 0.045, 0.0],
+            [0.0, neck_y, 0.002],
+            [0.0, head_y - hry * 0.35, 0.004],
+            [0.0, head_y + hry * 0.06, 0.006],
+            [0.0, head_y + hry * 0.48, 0.005],
+            [0.0, head_y + hry * 0.80, 0.002],
+            [0.0, (h - 0.012).min(crown_cap), 0.0],
+        ],
+        17,
+    );
+    let head_rad = hermite_radii_with_domes(
+        &[
+            (spec.chest_rx_m * 0.52, spec.chest_rz_m * 0.80),
+            (nck_r * 1.04, nck_r),
+            (hrx * 0.88, hrz * 0.88),
+            (hrx * 1.02, hrz * 1.02),
+            (hrx * 0.98, hrz * 0.98),
+            (hrx * 0.84, hrz * 0.84),
+            (hrx * 0.60, hrz * 0.60),
+        ],
+        17,
+        false,
+        true,
+    );
+    append_closed_tube_js(
+        &build_parallel_transport_stations(&head_pts, &head_rad, Some([1.0, 0.0, 0.0])),
+        20,
+        &[
+            (HaringBone::UpperChest as usize, bones[3], bones[4]),
+            (HaringBone::Neck as usize, bones[4], bones[5]),
+            (HaringBone::Head as usize, bones[5], [0.0, h, 0.0]),
+        ],
+        0.0,
+        &mut positions,
+        &mut body_indices,
+        &mut joints,
+        &mut weights,
+    );
+
+    // 2. Torso (20 radial, 17 rings)
+    let torso_pts = catmull_rom_sample(
+        &[
+            [0.0, hip_y - 0.070, 0.0],
+            [0.0, hip_y, 0.002],
+            [0.0, spine_y, 0.004],
+            [0.0, chest_y, 0.005],
+            [0.0, up_chest_y, 0.003],
+            [0.0, neck_y - 0.010, 0.001],
+            [0.0, neck_y + 0.025, 0.0],
+        ],
+        17,
+    );
+    let torso_rad = hermite_radii_with_domes(
+        &[
+            (spec.pelvis_rx_m * 0.86, spec.pelvis_rz_m * 0.86),
+            (spec.pelvis_rx_m, spec.pelvis_rz_m),
+            (spec.waist_rx_m, spec.waist_rz_m),
+            (spec.chest_rx_m, spec.chest_rz_m),
+            (spec.shoulder_half_w_m * 0.96, spec.chest_rz_m * 0.92),
+            (nck_r * 1.15, nck_r * 1.05),
+            (nck_r * 0.96, nck_r * 0.94),
+        ],
+        17,
+        true,
+        false,
+    );
+    append_closed_tube_js(
+        &build_parallel_transport_stations(&torso_pts, &torso_rad, Some([1.0, 0.0, 0.0])),
+        20,
+        &[
+            (HaringBone::Hips as usize, [0.0, hip_y - 0.060, 0.0], bones[1]),
+            (HaringBone::Spine as usize, bones[1], bones[2]),
+            (HaringBone::Chest as usize, bones[2], bones[3]),
+            (HaringBone::UpperChest as usize, bones[3], bones[4]),
+        ],
+        0.0,
+        &mut positions,
+        &mut body_indices,
+        &mut joints,
+        &mut weights,
+    );
+
+    // 3. Arms + paddle hands (18 radial, 19 rings each)
+    let ar = spec.arm_radius_m;
+    let hnd_r = spec.hand_radius_m;
+    for side in [1.0f32, -1.0f32] {
+        let (sh_i, ua_i, fa_i, hd_i) = if side > 0.0 {
+            (6usize, 7usize, 8usize, 9usize)
+        } else {
+            (10usize, 11usize, 12usize, 13usize)
+        };
+        let sh_x = bones[sh_i][0];
+        let up_x = bones[ua_i][0];
+        let el_x = bones[fa_i][0];
+        let wr_x = bones[hd_i][0];
+        let arm_y = bones[ua_i][1];
+        let hand_tip_x = wr_x + side * hnd_r * 1.25;
+        let arm_pts = catmull_rom_sample(
+            &[
+                [side * sh_x.abs() * 0.45, arm_y - 0.006, 0.0],
+                [up_x, arm_y, 0.0],
+                [(up_x + el_x) * 0.5, arm_y, 0.0],
+                [el_x, arm_y, 0.0],
+                [wr_x, arm_y, 0.0],
+                [hand_tip_x, arm_y, 0.004],
+            ],
+            19,
+        );
+        let arm_rad = hermite_radii_with_domes(
+            &[
+                (ar * 1.12, ar * 1.10),
+                (ar * 1.04, ar * 1.02),
+                (ar * 0.96, ar * 0.96),
+                (ar * 0.90, ar * 0.90),
+                (hnd_r * 0.78, hnd_r * 0.92),
+                (hnd_r * 0.72, hnd_r * 1.06),
+            ],
+            19,
+            false,
+            true,
+        );
+        append_closed_tube_js(
+            &build_parallel_transport_stations(&arm_pts, &arm_rad, Some([0.0, 1.0, 0.0])),
+            18,
+            &[
+                (sh_i, bones[3], bones[ua_i]),
+                (ua_i, bones[ua_i], bones[fa_i]),
+                (fa_i, bones[fa_i], bones[hd_i]),
+                (
+                    hd_i,
+                    bones[hd_i],
+                    [hand_tip_x + side * 0.02, arm_y, 0.0],
+                ),
+            ],
+            0.0,
+            &mut positions,
+            &mut body_indices,
+            &mut joints,
+            &mut weights,
+        );
+    }
+
+    // 4. Legs + flat-soled wedge feet (18 radial, 22 rings each)
+    let thr = spec.thigh_radius_m;
+    let clr = spec.calf_r_m.max(thr * 0.7);
+    let anr = spec.ankle_radius_m;
+    let f_len = spec.foot_len_m;
+    let f_w = spec.foot_width_m;
+    let f_h = spec.foot_height_m;
+    for side in [1.0f32, -1.0f32] {
+        let (th_i, sk_i, ft_i, to_i) = if side > 0.0 {
+            (14usize, 15usize, 16usize, 17usize)
+        } else {
+            (18usize, 19usize, 20usize, 21usize)
+        };
+        let leg_x = bones[ft_i][0];
+        let hx = bones[th_i][0];
+        let hy = bones[th_i][1];
+        let ky = bones[sk_i][1];
+        let ay = bones[ft_i][1];
+        let leg_pts = catmull_rom_sample(
+            &[
+                [hx, hy + 0.028, 0.0],
+                [(hx + leg_x) * 0.5, (hy + ky) * 0.5, 0.004],
+                [leg_x, ky, 0.006],
+                [leg_x, (ky + ay) * 0.5, 0.002],
+                [leg_x, ay, -0.004],
+                [leg_x, f_h * 0.52, -0.015],
+                [leg_x, f_h * 0.45, f_len * 0.35],
+                [leg_x, f_h * 0.32, f_len * 0.72],
+                [leg_x, f_h * 0.22, f_len * 0.94],
+            ],
+            22,
+        );
+        let leg_rad = hermite_radii_with_domes(
+            &[
+                (thr * 1.06, thr * 1.06),
+                (thr * 0.96, thr * 0.96),
+                (clr, clr),
+                (clr * 0.96, clr * 0.96),
+                (anr, anr * 1.04),
+                (f_w * 0.95, f_h * 0.48),
+                (f_w * 1.02, f_h * 0.44),
+                (f_w * 0.92, f_h * 0.32),
+                (f_w * 0.65, f_h * 0.22),
+            ],
+            22,
+            false,
+            true,
+        );
+        append_closed_tube_js(
+            &build_parallel_transport_stations(&leg_pts, &leg_rad, Some([1.0, 0.0, 0.0])),
+            18,
+            &[
+                (HaringBone::Hips as usize, bones[0], bones[th_i]),
+                (th_i, bones[th_i], bones[sk_i]),
+                (sk_i, bones[sk_i], bones[ft_i]),
+                (ft_i, bones[ft_i], bones[to_i]),
+                (to_i, bones[to_i], [leg_x, f_h * 0.20, f_len]),
+            ],
+            f_h * 0.70,
+            &mut positions,
+            &mut body_indices,
+            &mut joints,
+            &mut weights,
+        );
+    }
+
+    let s = h / 1.320;
+    let outline_scales: Vec<f32> = positions
+        .iter()
+        .map(|&p| {
+            let ax = p[0].abs();
+            let in_armpit_or_inner_elbow = ax > 0.135 * s
+                && ax < 0.420 * s
+                && p[1] > 0.84 * s
+                && (p[1] < 0.935 * s || p[2] > 0.032 * s);
+            let in_back_knee_fold =
+                ax > 0.04 * s && (p[1] - 0.325 * s).abs() < 0.068 * s && p[2] < -0.025 * s;
+            if in_armpit_or_inner_elbow || in_back_knee_fold {
+                0.35
+            } else {
+                1.0
+            }
+        })
+        .collect();
+
+    // Floating motion ticks reuse the calibrated choreography emitter downstream;
+    // the silhouette harness ignores ticks (bare + hull masks only).
+    let smooth_normals = weld_smooth_normals(&positions, &body_indices);
+    HaringMeshAsset {
+        lod: HaringLod::RenderHigh,
+        positions,
+        smooth_normals,
+        outline_scales,
+        body_indices,
+        tick_positions: Vec::new(),
+        tick_indices: Vec::new(),
+        joints,
+        weights,
+        rest_bone_origins: bones,
+        outline_margin_m: spec.outline_margin_m,
+    }
 }
 
 /// Computes position-welded area-weighted smooth normals so identical spatial vertices share
@@ -1147,6 +1583,7 @@ impl HaringMeshAsset {
         mut frames: [([f32; 4], [f32; 3]); HARING_BONE_COUNT],
         squash_y: f32,
         aerial_y_m: f32,
+        preserve_world_y: bool,
     ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, [([f32; 4], [f32; 3]); HARING_BONE_COUNT]) {
         let mut dqs = [DualQuat {
             real: [0.0, 0.0, 0.0, 1.0],
@@ -1206,10 +1643,13 @@ impl HaringMeshAsset {
             }
             out_pos.push(wp);
         }
-        let target_floor = aerial_y_m.max(0.0);
         let min_y = out_pos.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
         if min_y.is_finite() {
-            let lift = target_floor - min_y;
+            let lift = if preserve_world_y {
+                if min_y < -0.005 { -min_y } else { 0.0 }
+            } else {
+                aerial_y_m.max(0.0) - min_y
+            };
             if lift.abs() > 1e-6 {
                 for p in &mut out_pos {
                     p[1] += lift;
@@ -1230,7 +1670,7 @@ impl HaringMeshAsset {
         pose: &HaringSkeletonPose,
     ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, [([f32; 4], [f32; 3]); HARING_BONE_COUNT]) {
         let frames = eval_skeleton_bone_frames(&self.rest_bone_origins, pose);
-        self.skin_with_frames_and_dqs(frames, pose.squash_y, pose.aerial_y_m)
+        self.skin_with_frames_and_dqs(frames, pose.squash_y, pose.aerial_y_m, false)
     }
 
     /// Evaluates full 3D unit-quaternion pose (`HaringQuatPose22`) through Dual Quaternion Skinning + floor clamp.
@@ -1239,7 +1679,7 @@ impl HaringMeshAsset {
         pose: &HaringQuatPose22,
     ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, [([f32; 4], [f32; 3]); HARING_BONE_COUNT]) {
         let frames = eval_skeleton_bone_frames_quat22(&self.rest_bone_origins, pose);
-        self.skin_with_frames_and_dqs(frames, pose.squash_y, pose.aerial_y_m)
+        self.skin_with_frames_and_dqs(frames, pose.squash_y, pose.aerial_y_m, pose.preserve_world_y)
     }
 
     pub fn skin_mesh_dqs_quat22(&self, pose: &HaringQuatPose22) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
@@ -1481,5 +1921,39 @@ mod tests {
             assert_eq!(smesh.open_boundary_edge_count(), 0);
             assert_eq!(smesh.max_welded_normal_mismatch(), 0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod js_mirror_tests {
+    use super::*;
+    use crate::rig::haring_dancer_sc::calibrated_slot_js_spec;
+    use std::collections::HashMap;
+
+    #[test]
+    fn js_mirror_mesh_is_closed_manifold_with_js_vertex_budget() {
+        let spec = calibrated_slot_js_spec(3); // blue
+        let m = build_haring_js_tubular_mesh(&spec);
+        // JS parts: head 1+17*20+1=342, torso 342, arms 2*(1+19*18+1)=688, legs 2*(1+22*18+1)=796
+        assert_eq!(m.positions.len(), 342 + 342 + 688 + 796, "vertex budget");
+        // closed manifold: every undirected edge shared by exactly two triangles
+        let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
+        for t in &m.body_indices {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+        assert!(edges.values().all(|&c| c == 2), "non-manifold edges present");
+        // skinning arrays cover every vertex with normalized 4-bone weights
+        assert_eq!(m.joints.len(), m.positions.len());
+        for w in &m.weights {
+            assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        }
+        // rest bbox: crown ~ stature, sole ~ floor
+        let ymax = m.positions.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+        let ymin = m.positions.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+        assert!(ymax > spec.stature_m - 0.06, "crown {ymax}");
+        assert!(ymin < 0.01, "sole {ymin}");
     }
 }
